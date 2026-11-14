@@ -1,10 +1,36 @@
-# prompt-audit 技能說明（提示詞與規則健檢）
+# prompt-audit（提示詞與規則健檢工具）
 
-本技能讓 AI Agent（Antigravity、Claude Code、OpenCode）在修改任何設定前，先以「靜態腳本快篩 ＋ AI 語意審查」的方式，為工作區與全域提示詞設定檔做完整體檢，並產出包含 Diff 的結構化報告供使用者確認後才套用。
+> 一鍵幫 **Google Antigravity**、**Claude Code** 與 **OpenCode** 做提示詞與規則檔健檢的小工具：自動抓出會被系統靜默忽略的語法錯誤、超標截斷、失效路徑與重複規則，先產出包含 Diff 的健檢報告，經你確認後才會改檔。
+
+平常規則檔與技能檔寫多了，常會遇到「明明有寫規則，AI 卻沒照做」或「上下文默默被吃掉」的問題。`prompt-audit` 採用 **「Python 靜態快篩 ＋ AI 語意審查」** 雙軌機制，替工作區與全域設定做完整體檢。
 
 ---
 
-## 一、技能目錄結構
+## 一、快速開始（免安裝額外套件，只要有 Python 3）
+
+### 方式 A：作為 AI 技能使用
+將整個 `prompt-audit` 資料夾放到對應工具的全域或專案技能目錄（例如 `~/.gemini/config/skills/prompt-audit`、`~/.claude/skills/prompt-audit` 或 `~/.config/opencode/skills/prompt-audit`），接著在對話中輸入 `/prompt-audit`，或直接請 AI「幫我做提示詞與規則健檢」即可。
+
+### 方式 B：在終端機直接跑靜態快篩
+不需要透過 AI 對話，也能隨時執行 [scripts/audit_scanner.py](./scripts/audit_scanner.py)（僅使用 Python 3 標準函式庫，無需建立 `.venv`）：
+
+```bash
+# 掃描指定專案工作區 + 本機全域設定（輸出 Markdown 報告）
+python scripts/audit_scanner.py --workspace "D:/AI_Workspace/my_project"
+
+# 僅掃描目前工作區（略過使用者家目錄的全域設定）
+python scripts/audit_scanner.py --workspace "." --skip-global
+
+# 指定自訂規範基準檔（預設讀取 references/spec_baseline.md）
+python scripts/audit_scanner.py --workspace "." --baseline "./custom_baseline.md"
+
+# 以 JSON 格式輸出供程式或自動化流程讀取
+python scripts/audit_scanner.py --workspace "." --json
+```
+
+---
+
+## 二、專案目錄結構
 
 ```text
 prompt-audit/
@@ -18,15 +44,15 @@ prompt-audit/
 
 ---
 
-## 二、運作方式與檢查維度
+## 三、運作方式與檢查維度
 
 本技能採用**「本機基準紀錄檔 ＋ 卡片確認是否聯網重查」**的雙軌機制：
-- 執行時，腳本會先讀取 `references/spec_baseline.md` 的 `last_verified_date` 並換算距今天數。
+- 執行時，腳本會先讀取 [references/spec_baseline.md](./references/spec_baseline.md) 的 `last_verified_date` 並換算距今天數。
 - 在開發機（有外網）環境，AI 會先跳出選擇題卡片顯示距今天數，讓你決定「直接用現有基準健檢（省時）」或「先聯網查證三家最新官方說明並更新基準」；在無外網的管制機環境則自動使用離線基準。
-- 健檢項目涵蓋：
+- 健檢項目涵蓋五大面向：
   1. **無聲丟棄、已停用機制與 YAML 語法檢查**：
      - 偵測獨立 `AGENTS.md` / `GEMINI.md` 是否誤加 YAML frontmatter。
-     - 驗證 `rules/*.md` 的 `trigger`（`always_on`、`model_decision`、`glob`、`manual`），抓出駝峰命名（如 `alwaysOn`）、漏寫 `description`、`glob` 萬用字元未加引號（如 `globs: *.py` 會被 YAML 解析失敗），以及未註冊於 `rules.json` / `skills.json` 的子資料夾檔案。
+     - 驗證 `rules/*.md` 的 `trigger`（`always_on`、`model_decision`、`glob`、`manual`），抓出駝峰命名（如 `alwaysOn`）、漏寫 `description`、`glob` 萬用字元未加引號（如 `globs: *.py` 會被 YAML 解析失敗），以及未註冊於 `rules.json` / `skills.json` 的深層子資料夾檔案（自動略過 `examples/`、`references/` 等非正式技能子目錄）。
      - 對照 `spec_baseline.md` 標記已停用／棄用機制（如舊 Workflows 停用）。
   2. **檔案大小與 Token 預算水位**：
      - 檢查單一規則檔展開 `@[label](path)` 後是否超過 Antigravity `24,000 bytes`（24 KB）截斷上限。
@@ -37,26 +63,6 @@ prompt-audit/
      - 檢查工作區 `AGENTS.md` 是否控制在 `200` 行內、「已知的坑」是否超過 `10` 條，並提醒將單一 `always_on` 規則檔併回 `AGENTS.md`、自有專案不另建 `CLAUDE.md`。
   5. **跨檔矛盾、重複與跨模型寫法指引**：
      - 由腳本初步標記非程式碼區塊內的 `CRITICAL`、`IMPORTANT`、`NEVER EVER` 等高壓字眼，再由 AI 依 `spec_baseline.md` 區分「硬性規格錯誤」與「跨模型瘦身建議」，並比對 Global 與 Workspace 是否有衝突或重複規範。
-
----
-
-## 三、手動執行靜態快篩腳本（CLI 範例）
-
-即使不透過對話觸發技能，也可直接在終端機執行腳本快速掃描指定專案：
-
-```bash
-# 掃描指定專案工作區 + 本機全域設定（輸出 Markdown 報告）
-python global/prompt-audit/scripts/audit_scanner.py --workspace "D:/AI_Workspace/my_project"
-
-# 僅掃描工作區（略過使用者家目錄全域設定）
-python global/prompt-audit/scripts/audit_scanner.py --workspace "." --skip-global
-
-# 指定自訂規範基準檔（預設讀取同技能下的 references/spec_baseline.md）
-python global/prompt-audit/scripts/audit_scanner.py --workspace "." --baseline "./custom_baseline.md"
-
-# 以 JSON 格式輸出供程式或自動化流程讀取
-python global/prompt-audit/scripts/audit_scanner.py --workspace "." --json
-```
 
 ---
 
