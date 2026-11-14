@@ -1,0 +1,20 @@
+# 憑證與環境變數
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.pem
+*.key
+
+# Python 虛擬環境與快取
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 日誌與本機暫存
+*.log
+.DS_Store
+Thumbs.db

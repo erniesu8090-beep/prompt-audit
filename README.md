@@ -1,0 +1,67 @@
+# prompt-audit 技能說明（提示詞與規則健檢）
+
+本技能讓 AI Agent（Antigravity、Claude Code、OpenCode）在修改任何設定前，先以「靜態腳本快篩 ＋ AI 語意審查」的方式，為工作區與全域提示詞設定檔做完整體檢，並產出包含 Diff 的結構化報告供使用者確認後才套用。
+
+---
+
+## 一、技能目錄結構
+
+```text
+prompt-audit/
+├── SKILL.md                      # 技能主檔（流程規範、卡片詢問與報告格式）
+├── README.md                     # 本說明文件
+├── references/
+│   └── spec_baseline.md          # 官方硬性規格基準＋跨模型寫法指引（含 last_verified_date）
+└── scripts/
+    └── audit_scanner.py          # 跨平台 Python 靜態快篩腳本（純標準函式庫）
+```
+
+---
+
+## 二、運作方式與檢查維度
+
+本技能採用**「本機基準紀錄檔 ＋ 卡片確認是否聯網重查」**的雙軌機制：
+- 執行時，腳本會先讀取 `references/spec_baseline.md` 的 `last_verified_date` 並換算距今天數。
+- 在開發機（有外網）環境，AI 會先跳出選擇題卡片顯示距今天數，讓你決定「直接用現有基準健檢（省時）」或「先聯網查證三家最新官方說明並更新基準」；在無外網的管制機環境則自動使用離線基準。
+- 健檢項目涵蓋：
+  1. **無聲丟棄、已停用機制與 YAML 語法檢查**：
+     - 偵測獨立 `AGENTS.md` / `GEMINI.md` 是否誤加 YAML frontmatter。
+     - 驗證 `rules/*.md` 的 `trigger`（`always_on`、`model_decision`、`glob`、`manual`），抓出駝峰命名（如 `alwaysOn`）、漏寫 `description`、`glob` 萬用字元未加引號（如 `globs: *.py` 會被 YAML 解析失敗），以及未註冊於 `rules.json` / `skills.json` 的子資料夾檔案。
+     - 對照 `spec_baseline.md` 標記已停用／棄用機制（如舊 Workflows 停用）。
+  2. **檔案大小與 Token 預算水位**：
+     - 檢查單一規則檔展開 `@[label](path)` 後是否超過 Antigravity `24,000 bytes`（24 KB）截斷上限。
+     - 統計所有常駐規則（Global + Workspace `AGENTS.md` / `GEMINI.md` + `always_on`）對 `20,000 tokens` 總預算的估算佔比。
+  3. **失效路徑與檔案連結掃描**：
+     - 驗證 `@[label](path)` 與相對 Markdown 連結指向的檔案、腳本是否仍存在（自動排除程式碼區塊與佔位符範例）。
+  4. **個人專案規則對齊**：
+     - 檢查工作區 `AGENTS.md` 是否控制在 `200` 行內、「已知的坑」是否超過 `10` 條，並提醒將單一 `always_on` 規則檔併回 `AGENTS.md`、自有專案不另建 `CLAUDE.md`。
+  5. **跨檔矛盾、重複與跨模型寫法指引**：
+     - 由腳本初步標記非程式碼區塊內的 `CRITICAL`、`IMPORTANT`、`NEVER EVER` 等高壓字眼，再由 AI 依 `spec_baseline.md` 區分「硬性規格錯誤」與「跨模型瘦身建議」，並比對 Global 與 Workspace 是否有衝突或重複規範。
+
+---
+
+## 三、手動執行靜態快篩腳本（CLI 範例）
+
+即使不透過對話觸發技能，也可直接在終端機執行腳本快速掃描指定專案：
+
+```bash
+# 掃描指定專案工作區 + 本機全域設定（輸出 Markdown 報告）
+python global/prompt-audit/scripts/audit_scanner.py --workspace "D:/AI_Workspace/my_project"
+
+# 僅掃描工作區（略過使用者家目錄全域設定）
+python global/prompt-audit/scripts/audit_scanner.py --workspace "." --skip-global
+
+# 指定自訂規範基準檔（預設讀取同技能下的 references/spec_baseline.md）
+python global/prompt-audit/scripts/audit_scanner.py --workspace "." --baseline "./custom_baseline.md"
+
+# 以 JSON 格式輸出供程式或自動化流程讀取
+python global/prompt-audit/scripts/audit_scanner.py --workspace "." --json
+```
+
+---
+
+## 四、搭配指令建議（依介面環境區分）
+
+- **Antigravity CLI (`agy`)**：可先輸入 `/context` 檢視即時視窗佔用；核准修改 `SKILL.md` 後執行 `/skills reload` 立即生效。
+- **Antigravity 桌面版 / IDE**：若要查看對話實際 Context Token 水位，可搭配全域技能 `context-usage`；修改 `SKILL.md` 後於下一輪對話自動生效。
+- **日常單條修正**：在 Antigravity 對話中若僅需更新單條剛發生的過時規則，可直接使用官方內建 `/learn` 指令產出 `learning_proposal.md` 提案。
