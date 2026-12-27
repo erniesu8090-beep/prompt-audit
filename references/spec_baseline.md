@@ -3,7 +3,7 @@
 > 本檔為 `prompt-audit` 的本機離線基準（Single Source of Truth），供日常健檢快速讀取；管制機亦可透過 Git 與全域部署腳本取得最新版。
 > 更新基準時，請先查證官方文件或 Changelog，只更新有變動的項目與日期；查不到或受限於搜尋快取時誠實標註，不憑記憶推論。
 
-- **last_verified_date**: 2026-12-20
+- **last_verified_date**: 2026-12-27
 
 ## 各工具官方來源與最近查證日
 
@@ -40,6 +40,7 @@
 ### 2. Claude Code
 - **規則檔相容性**：v2.1.277+ 原生讀取 `AGENTS.md`，但路徑上只要有 `CLAUDE.md`、`.claude/CLAUDE.md` 或 `CLAUDE.local.md`，所有 `AGENTS.md` 會被全部跳過（`~/.claude/CLAUDE.md` 除外），除非於 `~/.claude/settings.json` 設定 `instructionFiles: "claude-md-and-agents-md"`。
 - **容量與結構**：建議每份規則檔維持 `200` 行內；隨需載入規則（子資料夾 `CLAUDE.md`、`paths` 限定規則）自 v2.1.309 起單檔字元上限為 `40,000` 字元（200K 視窗；1M 視窗為 `150K～200K` 字元），超過只取開頭。
+- **Auto Memory (`MEMORY.md`)**：啟動時僅載入 `MEMORY.md` 索引前 **`200` 行或 `25 KB`**，作為目錄索引按需讀取細節。
 - **模組化規則與技能**：`.claude/rules/*.md`（遞迴掃描，`paths` 限定）與 `.claude/skills/<name>/SKILL.md`（v2.1.326 起啟動會檢查 `--allowedTools`／`--disallowedTools`／`--tools` 不完整規則；v2.1.328～329 Code Mode 下 `PreToolUse` 阻擋需明定 `"onFailure": "block"`；v2.1.330 排程／`/loop` 最長延至 30 天；v2.1.332 新增 MCP server skills 與 `PreSkillShellCommand`，`v2.1.353` 轉為 GA；v2.1.335 新增 `Interrupt` hook；v2.1.336 支援 Remote Control Team Approvals；`v2.1.345` Breaking Change：Auto 模式不再套用 `sandbox.autoAllowBashIfSandboxed`，且呼叫提問工具後中止同回合後續動作；`v2.1.347` Breaking Change：設定 `CLAUDE_CONFIG_DIR` 時不再自動載入預設 `~/.claude` 規則、`Bash(rm *)` 放行不再涵蓋 `xargs`；`v2.1.349` 子代理預設並發上限提至 64（≤4GB 記憶體為 32）；`v2.1.352` 新增 `/code-review --stack` 與 MCP 工具參數級 `deny`/`ask`）。
 - **內建健檢對應**：`/doctor prompt-audit`（別名 `/checkup prompt-audit`，v2.1.283+）；v2.1.335 新增 `/claude-api harness-audit`（健檢自訂 Agent Harness 程式碼）。
 
@@ -82,4 +83,4 @@
 ## 三、定期更新基準時的查證限制與注意事項
 
 - **搜尋快取延遲**：`search_web` 依賴搜尋引擎索引，可能抓不到「當天剛發布」的細微改動；需要確認最新異動時，請優先檢視各家 Changelog 或固定文件頁，若無法讀取或網站採動態渲染，須在報告中誠實標示限制。
-- **雙邊同步提醒**：若在已部署目錄（例如 `~/.gemini/config/skills/prompt-audit/references/spec_baseline.md`）更新了本檔，請提醒使用者回寫工作區母本（`附屬軟件/prompt-audit/references/spec_baseline.md`）並同步回全域技能目錄，以免下次同步時被舊版覆蓋。
+- **跨工具同步提醒**：本專案已內建 [deploy_skill.py](../scripts/deploy_skill.py)，更新本檔後可執行部署腳本一鍵同步至本機已安裝的 AI 工具全域技能目錄；若從已部署目錄（例如 `~/.gemini/config/skills/prompt-audit/references/spec_baseline.md`）直接修改，務必回寫工作區母本（`附屬軟件/prompt-audit/references/spec_baseline.md`）再重新同步，以免下次部署被舊版覆蓋。

@@ -1,6 +1,6 @@
 # prompt-audit（六層 Harness 總健檢工具）
 
-> 一鍵幫 **Google Antigravity**、**Claude Code** 與 **OpenCode** 做 **六層 Harness 總健檢（Rules／Skills／Plugins／Hooks／Memory／MCP）** 的小工具：自動抓出會被系統靜默忽略的語法錯誤、超標截斷、失效路徑、重複規則與陳舊記憶，並提供規則減法標籤與全工作區園藝掃描，先產出包含 Diff 的健檢報告，經你確認後才會改檔。
+> 一鍵幫 **Google Antigravity**、**Claude Code**、**OpenAI Codex** 與 **OpenCode** 做 **六層 Harness 總健檢（Rules／Skills／Plugins／Hooks／Memory／MCP）** 的小工具：自動抓出會被系統靜默忽略的語法錯誤、超標截斷、失效路徑、跨引擎同步漂移、重複規則與陳舊記憶，並提供唯讀 Diff 修復預覽、單檔 HTML 視覺化報告、規則減法標籤與全工作區園藝掃描。
 
 平常規則檔與技能檔寫多了，常會遇到「明明有寫規則，AI 卻沒照做」或「上下文默默被吃掉」的問題。`prompt-audit` 採用 **「Python 靜態快篩 ＋ AI 語意減法審查」** 雙軌機制，替工作區與全域六層設定做完整體檢。
 
@@ -29,6 +29,15 @@ python scripts/audit_scanner.py --workspace "." --baseline "./custom_baseline.md
 
 # 以 JSON 格式輸出供程式或自動化流程讀取
 python scripts/audit_scanner.py --workspace "." --json
+
+# 產出唯讀安全語法修復預覽（Unified Diff，不改原檔）
+python scripts/audit_scanner.py --workspace "." --fix-preview
+
+# 產出零外部依賴單檔 HTML 視覺化報告
+python scripts/audit_scanner.py --workspace "." --html "report.html"
+
+# 跨平台一鍵部署至本機已安裝工具（先 --dry-run 預覽）
+python scripts/deploy_skill.py --dry-run
 ```
 
 ---
@@ -39,12 +48,17 @@ python scripts/audit_scanner.py --workspace "." --json
 prompt-audit/
 ├── SKILL.md                          # 技能主檔（流程規範、卡片詢問與報告格式）
 ├── README.md                         # 本說明文件
+├── AGENTS.md                         # 本專案開發規則與已知的坑
+├── PROGRESS.md                       # 跨對話進度交接紀錄
 ├── docs/
 │   └── harness_prompt_audit_guide.md # 六層 Harness 提示詞健檢與治理實戰指南
 ├── references/
 │   └── spec_baseline.md              # 官方硬性規格基準＋跨模型寫法指引（含 last_verified_date）
-└── scripts/
-    └── audit_scanner.py              # 跨平台 Python 靜態快篩腳本（純標準函式庫）
+├── scripts/
+│   ├── audit_scanner.py              # 跨平台 Python 靜態快篩腳本（純標準函式庫）
+│   └── deploy_skill.py               # 跨平台一鍵部署腳本（支援 --dry-run / --targets）
+└── tests/
+    └── test_audit_scanner.py         # 自動化單元測試
 ```
 
 > 完整架構理念、確定性 Hooks、金絲雀消融題庫與定期排程範本，請參閱 [docs/harness_prompt_audit_guide.md](./docs/harness_prompt_audit_guide.md)。

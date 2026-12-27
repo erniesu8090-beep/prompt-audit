@@ -2,11 +2,12 @@
 
 自動盤點工作區與全域層級的規則檔（AGENTS.md、GEMINI.md、CLAUDE.md、rules/*.md）
 與技能檔（skills/*/SKILL.md），以確定性邏輯檢查：
-1. 檔案大小（24,000 bytes 單檔上限）、行數（AGENTS.md 200 行上限）與常駐 Token 預算（20,000 tokens）
-2. YAML Frontmatter 語法、trigger 合法性、glob 萬用字元引號與巢狀目錄未註冊陷阱（無聲丟棄檢查）
-3. 個人全域規則對齊（單一 always_on 規則合併建議、已知的坑 10 條上限、CLAUDE.md 並存檢查）
-4. @[label](path) 與相對檔案連結失效檢查
-5. 舊模型高壓贅詞快篩
+1. 檔案大小（Antigravity 24,000 bytes / Codex 32 KiB 上限）、行數（AGENTS.md 200 行上限）與常駐 Token 預算（20,000 tokens）
+2. YAML Frontmatter 語法、trigger 合法性、glob 萬用字元引號、巢狀目錄未註冊陷阱與舊 Workflows 殘留檢查
+3. 個人全域規則對齊（單一 always_on 規則合併建議、已知的坑 10 條上限、CLAUDE.md 並存檢查、跨引擎同步差異）
+4. @[label](path)、相對檔案連結與 opencode.jsonc instructions 路徑有效性檢查（嚴禁輸出機密欄位）
+5. 舊模型高壓贅詞快篩（排除 GitHub Markdown Alert 標記）
+6. 唯讀安全語法修復預覽（--fix-preview）與單檔 HTML 視覺化報告（--html）
 
 僅使用 Python 3 標準函式庫，跨平台支援 Windows / Linux / macOS。
 """
@@ -14,6 +15,9 @@
 from __future__ import annotations
 
 import argparse
+import difflib
+import hashlib
+import html
 import json
 import re
 import sys
@@ -30,7 +34,8 @@ except ImportError:
 SINGLE_FILE_BYTE_CAP = 24_000
 SINGLE_FILE_WARN_BYTES = 20_000
 DEFAULT_RULES_TOKEN_BUDGET = 20_000
-CODEX_MAX_BYTES = 32_768
+CODEX_DOC_MAX_BYTES = 32_768
+CODEX_DOC_WARN_BYTES = int(CODEX_DOC_MAX_BYTES * 0.85)
 AGENTS_MD_MAX_LINES = 200
 KNOWN_PITS_MAX_ITEMS = 10
 SKILL_MD_MAX_LINES = 500
@@ -77,13 +82,20 @@ BASELINE_DATE_RE = re.compile(
 )
 
 VALID_TRIGGERS = {"always_on", "model_decision", "glob", "manual"}
-CAMEL_CASE_TRIGGERS = {"alwaysOn", "modelDecision", "alwayson", "modeldecision"}
+CAMEL_CASE_TRIGGER_MAP = {
+    "alwaysOn": "always_on",
+    "modelDecision": "model_decision",
+    "alwayson": "always_on",
+    "modeldecision": "model_decision",
+}
+CAMEL_CASE_TRIGGERS = set(CAMEL_CASE_TRIGGER_MAP.keys())
 SKILL_NAME_RE = re.compile(r"^[a-z0-9-]+$")
 
 EMBED_LINK_RE = re.compile(r"@\[([^\]]*)\]\(([^)]+)\)")
 MD_LINK_RE = re.compile(r"(?<!!)(?<!@)\[([^\]]+)\]\(([^)]+)\)")
 FENCED_CODE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+GITHUB_ALERT_RE = re.compile(r"\[!(?:IMPORTANT|NOTE|TIP|WARNING|CAUTION)\]")
 
 LEGACY_PATTERNS = [
     ("CRITICAL", re.compile(r"\bCRITICAL\b")),
@@ -96,6 +108,19 @@ LEGACY_PATTERNS = [
 ]
 
 PLACEHOLDER_MARKERS = ("<", ">", "{", "}", "*", "?", "...", "path/to/", "example")
+SKILL_IGNORED_SUBDIRS = {
+    "examples",
+    "references",
+    "templates",
+    "assets",
+    "tests",
+    "docs",
+    ".git",
+    ".github",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+}
 
 
 @dataclass
@@ -116,7 +141,7 @@ class FileRecord:
     path: str
     scope: str  # "workspace" | "global"
     kind: str  # "instruction" | "rule" | "skill" | "manifest" | "project_doc"
-    agent: str  # "shared" | "antigravity" | "claude" | "opencode"
+    agent: str  # "shared" | "antigravity" | "claude" | "opencode" | "codex"
     bytes_size: int
     expanded_bytes: int
     lines: int
@@ -124,6 +149,18 @@ class FileRecord:
     trigger: str | None = None
     counts_toward_agy_budget: bool = False
     frontmatter: dict[str, Any] = field(default_factory=dict)
+    sha256: str = ""
+    skill_name: str | None = None
+
+
+@dataclass
+class FixPreview:
+    """唯讀安全語法修復的 Unified Diff 預覽。"""
+
+    file: str
+    category: str
+    description: str
+    diff: str
 
 
 @dataclass
@@ -198,24 +235,26 @@ class AuditSummary:
     scanned_files: list[FileRecord] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
     legacy_hits: list[LegacyHit] = field(default_factory=list)
+    fix_previews: list[FixPreview] = field(default_factory=list)
+    agy_always_on_bytes: int = 0
+    agy_always_on_est_tokens: int = 0
+    agy_budget_percent: float = 0.0
+    codex_total_bytes: int = 0
+    codex_budget_percent: float = 0.0
     patch_hits: list[PatchTagHit] = field(default_factory=list)
     model_pin_hits: list[ModelPinHit] = field(default_factory=list)
     harness_items: list[HarnessLayerItem] = field(default_factory=list)
     project_overviews: list[ProjectOverview] = field(default_factory=list)
     canary_evals_path: str | None = None
     canary_evals_days_ago: int | None = None
-    agy_always_on_bytes: int = 0
-    agy_always_on_est_tokens: int = 0
-    agy_budget_percent: float = 0.0
 
 
 def _configure_stdio() -> None:
     """確保 Windows 終端機也能以 UTF-8 輸出中文。"""
     for stream in (sys.stdout, sys.stderr):
-        reconf = getattr(stream, "reconfigure", None)
-        if callable(reconf):
+        if hasattr(stream, "reconfigure"):
             try:
-                reconf(encoding="utf-8")
+                stream.reconfigure(encoding="utf-8")
             except OSError:
                 pass
 
@@ -224,7 +263,7 @@ def _estimate_tokens(text: str) -> int:
     """以中英混合字元特徵估算 Token 數（僅供預算參考）。"""
     cjk_count = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
     other_count = len(text) - cjk_count
-    return max(1, round(cjk_count * 1.2 + other_count / 4.0)) if text else 0
+    return max(1, int(round(cjk_count * 1.2 + other_count / 4.0))) if text else 0
 
 
 def _find_repo_root(start: Path) -> Path:
@@ -397,7 +436,7 @@ def _resolve_target_path(
     if target.startswith("file:///"):
         local = target[len("file:///") :]
         return Path(local)
-    if target.startswith(("~/", "~\\")):
+    if target.startswith("~/") or target.startswith("~\\"):
         return Path.home() / target[2:]
 
     candidate_rel = (source_file.parent / target).resolve()
@@ -467,18 +506,25 @@ def _check_links_and_embeds(
     return extra_bytes
 
 
+def _text_sha256(text: str) -> str:
+    """將換行正規化為 LF 後計算短 SHA-256 雜湊（12 碼），避免跨平台換行假漂移。"""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
+
+
 def _scan_legacy_patterns(
     text: str, file_path: Path, legacy_hits: list[LegacyHit]
 ) -> None:
-    """在非程式碼區段掃描常見舊模型高壓字眼。"""
+    """在非程式碼區段掃描常見舊模型高壓字眼（排除 GitHub Markdown Alert 標記）。"""
     cleaned = _strip_code_preserving_lines(text)
     file_str = str(file_path)
     for line_idx, line in enumerate(cleaned.splitlines(), start=1):
         stripped = line.strip()
         if not stripped:
             continue
+        sanitized = GITHUB_ALERT_RE.sub("", line)
         for label, pattern in LEGACY_PATTERNS:
-            if pattern.search(line):
+            if pattern.search(sanitized):
                 snippet = stripped[:100] + ("..." if len(stripped) > 100 else "")
                 legacy_hits.append(
                     LegacyHit(
@@ -586,6 +632,7 @@ def _scan_subtraction_markers(
                         ),
                     )
                 )
+
 
 
 def _count_known_pits(text: str) -> int:
@@ -743,6 +790,7 @@ def _audit_instruction_file(
             trigger="always_on",
             counts_toward_agy_budget=counts_toward_agy,
             frontmatter=fm.get("fields", {}),
+            sha256=_text_sha256(text),
         )
     )
 
@@ -782,20 +830,17 @@ def _audit_rules_dir(
             )
 
         is_nested = md_file.parent.resolve() != rules_dir.resolve()
-        if (
-            is_nested
-            and agent == "antigravity"
-            and not _is_subpath_registered(md_file, rules_dir, manifest_entries)
-        ):
-            summary.findings.append(
-                Finding(
-                    severity="blocking",
-                    category="nested_rule_ignored",
-                    file=file_str,
-                    line=None,
-                    message="規則位於子資料夾內且未註冊於 rules.json，Antigravity 預設僅掃描第一層，此檔將被忽略",
+        if is_nested and agent == "antigravity":
+            if not _is_subpath_registered(md_file, rules_dir, manifest_entries):
+                summary.findings.append(
+                    Finding(
+                        severity="blocking",
+                        category="nested_rule_ignored",
+                        file=file_str,
+                        line=None,
+                        message="規則位於子資料夾內且未註冊於 rules.json，Antigravity 預設僅掃描第一層，此檔將被忽略",
+                    )
                 )
-            )
 
         trigger: str | None = None
         if agent == "antigravity":
@@ -917,6 +962,7 @@ def _audit_rules_dir(
                 trigger=trigger,
                 counts_toward_agy_budget=counts_toward_agy,
                 frontmatter=fields,
+                sha256=_text_sha256(text),
             )
         )
 
@@ -946,6 +992,12 @@ def _audit_skills_dir(
 
     skill_files = sorted(skills_dir.rglob("SKILL.md"))
     for skill_file in skill_files:
+        rel_parts = skill_file.relative_to(skills_dir).parts
+        # 略過單一技能內部的範例／參考／環境子目錄（除非已在 skills.json 明確註冊）
+        if len(rel_parts) > 2 and any(part in SKILL_IGNORED_SUBDIRS for part in rel_parts[1:-1]):
+            if not _is_subpath_registered(skill_file, skills_dir, manifest_entries):
+                continue
+
         text, bytes_size, bad_utf8 = _read_utf8(skill_file)
         line_count = len(text.splitlines())
         fm = _parse_frontmatter(text)
@@ -965,19 +1017,17 @@ def _audit_skills_dir(
             )
 
         # 檢查深度（標準為 skills/<name>/SKILL.md）
-        rel_parts = skill_file.relative_to(skills_dir).parts
-        if len(rel_parts) > 2 and not _is_subpath_registered(
-            skill_file, skills_dir, manifest_entries
-        ):
-            summary.findings.append(
-                Finding(
-                    severity="blocking",
-                    category="nested_skill_ignored",
-                    file=file_str,
-                    line=None,
-                    message="技能位於深層子目錄且未註冊於 skills.json，系統預設僅掃描第一層技能資料夾",
+        if len(rel_parts) > 2:
+            if not _is_subpath_registered(skill_file, skills_dir, manifest_entries):
+                summary.findings.append(
+                    Finding(
+                        severity="blocking",
+                        category="nested_skill_ignored",
+                        file=file_str,
+                        line=None,
+                        message="技能位於深層子目錄且未註冊於 skills.json，系統預設僅掃描第一層技能資料夾",
+                    )
                 )
-            )
 
         if not fm.get("has_frontmatter") or not fm.get("valid"):
             summary.findings.append(
@@ -1035,17 +1085,6 @@ def _audit_skills_dir(
                     )
                 )
 
-        if agent == "antigravity" and bytes_size > SINGLE_FILE_BYTE_CAP:
-            summary.findings.append(
-                Finding(
-                    severity="blocking",
-                    category="skill_file_too_large",
-                    file=file_str,
-                    line=None,
-                    message=f"SKILL.md 大小 {bytes_size:,} bytes，超過 Antigravity / Gemini 單檔 {SINGLE_FILE_BYTE_CAP:,} bytes 上限",
-                )
-            )
-
         if line_count > SKILL_MD_MAX_LINES:
             summary.findings.append(
                 Finding(
@@ -1074,46 +1113,340 @@ def _audit_skills_dir(
                 trigger="on_demand",
                 counts_toward_agy_budget=False,
                 frontmatter=fields,
+                sha256=_text_sha256(text),
+                skill_name=folder_name,
             )
         )
 
 
-def _strip_jsonc_comments(raw: str) -> str:
-    """簡易移除 JSONC 單行註解（保留字串內 // 與 /*）。"""
-    result: list[str] = []
-    in_str = False
-    escape = False
+def _strip_jsonc(text: str) -> str:
+    """安全移除 JSONC 的 // 單行註解、/* */ 多行註解與尾逗號，保留字串內的 //。"""
+    out: list[str] = []
     i = 0
-    n = len(raw)
+    n = len(text)
+    in_string = False
+    escaped = False
+
     while i < n:
-        ch = raw[i]
-        if in_str:
-            result.append(ch)
-            if escape:
-                escape = False
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
             elif ch == "\\":
-                escape = True
+                escaped = True
             elif ch == '"':
-                in_str = False
+                in_string = False
             i += 1
             continue
+
         if ch == '"':
-            in_str = True
-            result.append(ch)
+            in_string = True
+            out.append(ch)
             i += 1
-        elif ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            continue
+
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
             i += 2
-            while i < n and raw[i] != "\n":
+            while i < n and text[i] not in ("\n", "\r"):
                 i += 1
-        elif ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            continue
+
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
             i += 2
-            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
                 i += 1
             i += 2
-        else:
+            continue
+
+        out.append(ch)
+        i += 1
+
+    cleaned = "".join(out)
+    # 移除物件/陣列結尾前的多餘逗號（不在字串內）
+    result: list[str] = []
+    in_string = False
+    escaped = False
+    m = len(cleaned)
+    j = 0
+    while j < m:
+        ch = cleaned[j]
+        if in_string:
             result.append(ch)
-            i += 1
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            j += 1
+            continue
+        if ch == '"':
+            in_string = True
+            result.append(ch)
+            j += 1
+            continue
+        if ch == ",":
+            k = j + 1
+            while k < m and cleaned[k] in (" ", "\t", "\r", "\n"):
+                k += 1
+            if k < m and cleaned[k] in ("]", "}"):
+                j += 1
+                continue
+        result.append(ch)
+        j += 1
     return "".join(result)
+
+
+def _audit_opencode_config(
+    config_path: Path, base_dir: Path, summary: AuditSummary
+) -> None:
+    """檢查 opencode.jsonc 的 instructions 路徑有效性（嚴禁讀取或輸出其他機密欄位）。"""
+    text, _, bad_utf8 = _read_utf8(config_path)
+    file_str = str(config_path)
+    if bad_utf8:
+        summary.findings.append(
+            Finding(
+                severity="warning",
+                category="encoding",
+                file=file_str,
+                line=None,
+                message="opencode.jsonc 非標準 UTF-8 編碼",
+            )
+        )
+    try:
+        parsed = json.loads(_strip_jsonc(text))
+    except json.JSONDecodeError as exc:
+        summary.findings.append(
+            Finding(
+                severity="warning",
+                category="opencode_invalid_jsonc",
+                file=file_str,
+                line=exc.lineno,
+                message=f"opencode.jsonc 解析失敗（第 {exc.lineno} 行）：{exc.msg}",
+            )
+        )
+        return
+
+    if not isinstance(parsed, dict):
+        return
+    instructions = parsed.get("instructions")
+    if not isinstance(instructions, list):
+        return
+
+    for entry in instructions:
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        raw = entry.strip()
+        if raw.lower().startswith(("http://", "https://")):
+            continue
+
+        if any(ch in raw for ch in ("*", "?", "[")):
+            matched = list(base_dir.glob(raw))
+            if not matched:
+                summary.findings.append(
+                    Finding(
+                        severity="warning",
+                        category="opencode_missing_instruction",
+                        file=file_str,
+                        line=None,
+                        message=f"opencode.jsonc 的 instructions glob 模式 '{raw}' 未匹配到任何檔案（基準目錄：{base_dir}）",
+                    )
+                )
+            continue
+
+        if raw.startswith("~/") or raw.startswith("~\\"):
+            candidate = Path.home() / raw[2:]
+        else:
+            p = Path(raw)
+            candidate = p if p.is_absolute() else (base_dir / p)
+        if not candidate.exists():
+            summary.findings.append(
+                Finding(
+                    severity="warning",
+                    category="opencode_missing_instruction",
+                    file=file_str,
+                    line=None,
+                    message=f"opencode.jsonc 的 instructions 路徑 '{raw}' 不存在（預期：{candidate}）",
+                )
+            )
+
+
+def _audit_deprecated_workflows(wf_dir: Path, summary: AuditSummary) -> None:
+    """偵測已於 2026-10-19 停用之 Antigravity 舊 Workflows 殘留檔案。"""
+    if not wf_dir.is_dir():
+        return
+    for wf_file in sorted(wf_dir.rglob("*.md")):
+        summary.findings.append(
+            Finding(
+                severity="blocking",
+                category="deprecated_workflow",
+                file=str(wf_file),
+                line=None,
+                message="偵測到已停用之舊 Workflows 殘留（Antigravity 已於 2026-10-19 停用），請遷移為 skills/<name>/SKILL.md",
+            )
+        )
+
+
+def _check_cross_engine_sync(summary: AuditSummary) -> None:
+    """比對全域主檔與同名全域技能的 SHA-256，偵測版本漂移或部分漏裝。"""
+    # 1. 全域主檔漂移檢查
+    global_mains = [
+        rec
+        for rec in summary.scanned_files
+        if rec.scope == "global"
+        and rec.kind == "instruction"
+        and Path(rec.path).name in ("GEMINI.md", "CLAUDE.md", "AGENTS.md")
+        and rec.sha256
+    ]
+    if len(global_mains) >= 2:
+        unique_hashes = {rec.sha256 for rec in global_mains}
+        if len(unique_hashes) > 1:
+            detail = "；".join(
+                f"{rec.agent}: {Path(rec.path).name} ({rec.bytes_size:,} B, #{rec.sha256[:8]})"
+                for rec in global_mains
+            )
+            summary.findings.append(
+                Finding(
+                    severity="warning",
+                    category="global_instruction_drift",
+                    file="(Global Instructions Sync)",
+                    line=None,
+                    message=f"跨引擎全域主檔內容不一致：{detail}",
+                )
+            )
+
+    # 2. 全域同名技能內容漂移與漏裝檢查
+    global_skills = [
+        rec
+        for rec in summary.scanned_files
+        if rec.scope == "global" and rec.kind == "skill" and rec.skill_name
+    ]
+    if not global_skills:
+        return
+
+    engine_roots = {rec.agent for rec in global_skills if rec.agent != "shared"}
+    by_name: dict[str, list[FileRecord]] = {}
+    for rec in global_skills:
+        assert rec.skill_name is not None
+        by_name.setdefault(rec.skill_name, []).append(rec)
+
+    for skill_name, recs in sorted(by_name.items()):
+        hashes = {r.sha256 for r in recs if r.sha256}
+        if len(hashes) > 1:
+            detail = "；".join(f"{r.agent} (#{r.sha256[:8]})" for r in recs)
+            summary.findings.append(
+                Finding(
+                    severity="warning",
+                    category="skill_content_drift",
+                    file=f"(Skill: {skill_name})",
+                    line=None,
+                    message=f"同名全域技能 '{skill_name}' 在不同引擎間內容不一致：{detail}",
+                )
+            )
+        elif len(engine_roots) >= 2:
+            present = {r.agent for r in recs if r.agent != "shared"}
+            if present and present != engine_roots:
+                missing = sorted(engine_roots - present)
+                summary.findings.append(
+                    Finding(
+                        severity="suggestion",
+                        category="skill_partial_deploy",
+                        file=f"(Skill: {skill_name})",
+                        line=None,
+                        message=(
+                            f"全域技能 '{skill_name}' 僅部署於 {', '.join(sorted(present))}"
+                            f"（缺少：{', '.join(missing)}）"
+                        ),
+                    )
+                )
+
+
+def _build_fix_previews(summary: AuditSummary) -> None:
+    """針對確定性語法錯誤產出唯讀 Unified Diff 預覽，絕不修改原檔。"""
+    seen_targets: set[tuple[str, str]] = set()
+    for finding in summary.findings:
+        if finding.category not in (
+            "frontmatter_in_standalone",
+            "invalid_trigger",
+            "unquoted_glob",
+        ):
+            continue
+        target_key = (finding.file, finding.category)
+        if target_key in seen_targets:
+            continue
+        fpath = Path(finding.file)
+        if not fpath.is_file():
+            continue
+
+        raw_text, _, _ = _read_utf8(fpath)
+        orig_lines = raw_text.splitlines(keepends=True)
+        new_lines = list(orig_lines)
+        desc = ""
+
+        if finding.category == "frontmatter_in_standalone":
+            fm = _parse_frontmatter(raw_text)
+            if not fm.get("has_frontmatter") or not fm.get("valid"):
+                continue
+            end_line = int(fm.get("end_line", 0))
+            if end_line <= 0:
+                continue
+            trim_idx = end_line
+            while trim_idx < len(new_lines) and not new_lines[trim_idx].strip():
+                trim_idx += 1
+            new_lines = new_lines[trim_idx:]
+            desc = f"移除獨立 {fpath.name} 開頭不支援的 YAML frontmatter"
+
+        elif finding.category == "invalid_trigger":
+            if not finding.line or finding.line < 1 or finding.line > len(new_lines):
+                continue
+            old_line = new_lines[finding.line - 1]
+            match = re.match(r"^(\s*trigger\s*:\s*)(\S+)(\s*)$", old_line.rstrip("\r\n"))
+            if not match:
+                continue
+            raw_val = _strip_quotes(match.group(2))
+            fixed_val = CAMEL_CASE_TRIGGER_MAP.get(raw_val)
+            if not fixed_val:
+                continue
+            eol = "\r\n" if old_line.endswith("\r\n") else ("\n" if old_line.endswith("\n") else "")
+            new_lines[finding.line - 1] = f"{match.group(1)}{fixed_val}{match.group(3)}{eol}"
+            desc = f"將駝峰命名 trigger '{raw_val}' 修正為 '{fixed_val}'"
+
+        elif finding.category == "unquoted_glob":
+            if not finding.line or finding.line < 1 or finding.line > len(new_lines):
+                continue
+            old_line = new_lines[finding.line - 1]
+            match = re.match(r"^(\s*globs?\s*:\s*)(.+?)(\s*)$", old_line.rstrip("\r\n"))
+            if not match:
+                continue
+            val = match.group(2).strip()
+            if not val.startswith("*"):
+                continue
+            eol = "\r\n" if old_line.endswith("\r\n") else ("\n" if old_line.endswith("\n") else "")
+            escaped_val = val.replace('"', '\\"')
+            new_lines[finding.line - 1] = f'{match.group(1)}"{escaped_val}"{match.group(3)}{eol}'
+            desc = f"為以 * 開頭的 glob 值加上雙引號（{val}）"
+
+        if new_lines == orig_lines:
+            continue
+        diff_text = "".join(
+            difflib.unified_diff(
+                orig_lines,
+                new_lines,
+                fromfile=f"a/{fpath.name}",
+                tofile=f"b/{fpath.name}",
+            )
+        )
+        if diff_text:
+            seen_targets.add(target_key)
+            summary.fix_previews.append(
+                FixPreview(
+                    file=finding.file,
+                    category=finding.category,
+                    description=desc,
+                    diff=diff_text,
+                )
+            )
 
 
 def _file_age_days(path: Path, today: date | None = None) -> int | None:
@@ -1217,7 +1550,7 @@ def _check_mcp_config_file(path: Path, scope: str, agent: str, summary: AuditSum
     try:
         raw = path.read_text(encoding="utf-8-sig")
         if path.suffix.lower() == ".jsonc":
-            raw = _strip_jsonc_comments(raw)
+            raw = _strip_jsonc(raw)
         data = json.loads(raw)
     except (OSError, json.JSONDecodeError) as exc:
         summary.findings.append(
@@ -1743,6 +2076,7 @@ def _scan_all_projects(ws_root: Path, summary: AuditSummary) -> None:
             break
 
 
+
 def _read_baseline_status(
     baseline_path: Path, today: date | None = None
 ) -> tuple[bool, str | None, int | None]:
@@ -1770,6 +2104,7 @@ def run_audit(
     workspace: Path,
     skip_global: bool = False,
     baseline_path: Path | None = None,
+    build_fixes: bool = False,
     all_projects: bool = False,
 ) -> AuditSummary:
     """執行工作區與全域設定的靜態健檢掃描。"""
@@ -1837,7 +2172,6 @@ def run_audit(
 
         for filename, agent in (
             ("AGENTS.md", "shared"),
-            ("AGENTS.override.md", "codex"),
             ("GEMINI.md", "antigravity"),
             ("CLAUDE.md", "claude"),
             ("CLAUDE.local.md", "claude"),
@@ -1845,17 +2179,6 @@ def run_audit(
             fpath = directory / filename
             if fpath.is_file() and _mark_visited(fpath):
                 _audit_instruction_file(fpath, "workspace", agent, repo_root, summary)
-
-        if has_agents_md and (directory / "AGENTS.override.md").is_file():
-            summary.findings.append(
-                Finding(
-                    severity="warning",
-                    category="codex_override_shadows_agents",
-                    file=str(directory / "AGENTS.override.md"),
-                    line=None,
-                    message="OpenAI Codex 中同層 AGENTS.override.md 會完全覆蓋 AGENTS.md，請確認是否刻意取代",
-                )
-            )
 
         for dot_name in (".agents", ".agent", "_agents", "_agent"):
             dot_dir = directory / dot_name
@@ -1881,22 +2204,13 @@ def run_audit(
                     skills_dir, "workspace", "antigravity", skills_entries, repo_root, summary
                 )
 
-            workflows_dir = dot_dir / "workflows"
-            if workflows_dir.is_dir() and _mark_visited(workflows_dir):
-                for wf in sorted(workflows_dir.glob("*.md")):
-                    summary.findings.append(
-                        Finding(
-                            severity="warning",
-                            category="deprecated_workflows_dir",
-                            file=str(wf),
-                            line=None,
-                            message="舊版 Antigravity Workflows 已於 2026-10-19 停用，建議改用 /migrate-workflows 遷移至 .agents/skills/",
-                        )
-                    )
+            wf_dir = dot_dir / "workflows"
+            if wf_dir.is_dir() and _mark_visited(wf_dir):
+                _audit_deprecated_workflows(wf_dir, summary)
 
-        opencode_skills = directory / ".opencode" / "skills"
-        if opencode_skills.is_dir() and _mark_visited(opencode_skills):
-            _audit_skills_dir(opencode_skills, "workspace", "opencode", [], repo_root, summary)
+        opencode_cfg = directory / "opencode.jsonc"
+        if opencode_cfg.is_file() and _mark_visited(opencode_cfg):
+            _audit_opencode_config(opencode_cfg, directory, summary)
 
         claude_dir = directory / ".claude"
         if claude_dir.is_dir():
@@ -1921,26 +2235,12 @@ def run_audit(
             (home / ".gemini" / "config" / "GEMINI.md", "antigravity"),
             (home / ".claude" / "CLAUDE.md", "claude"),
             (home / ".claude" / "AGENTS.md", "claude"),
-            (home / ".codex" / "AGENTS.md", "codex"),
-            (home / ".codex" / "AGENTS.override.md", "codex"),
             (home / ".config" / "opencode" / "AGENTS.md", "opencode"),
+            (home / ".codex" / "AGENTS.md", "codex"),
         ]
         for fpath, agent in global_instructions:
             if fpath.is_file() and _mark_visited(fpath):
                 _audit_instruction_file(fpath, "global", agent, repo_root, summary)
-
-        if (home / ".codex" / "AGENTS.md").is_file() and (
-            home / ".codex" / "AGENTS.override.md"
-        ).is_file():
-            summary.findings.append(
-                Finding(
-                    severity="warning",
-                    category="codex_override_shadows_agents",
-                    file=str(home / ".codex" / "AGENTS.override.md"),
-                    line=None,
-                    message="OpenAI Codex 全域 ~/.codex/AGENTS.override.md 會完全覆蓋 ~/.codex/AGENTS.md，請確認是否刻意取代",
-                )
-            )
 
         gemini_cfg = home / ".gemini" / "config"
         if gemini_cfg.is_dir():
@@ -1956,27 +2256,38 @@ def run_audit(
                 _audit_skills_dir(
                     g_skills, "global", "antigravity", g_skills_entries, repo_root, summary
                 )
-            g_workflows = gemini_cfg / "workflows"
-            if g_workflows.is_dir() and _mark_visited(g_workflows):
-                for wf in sorted(g_workflows.glob("*.md")):
-                    summary.findings.append(
-                        Finding(
-                            severity="warning",
-                            category="deprecated_workflows_dir",
-                            file=str(wf),
-                            line=None,
-                            message="全域舊版 Antigravity Workflows 已於 2026-10-19 停用，建議遷移至全域 skills/ 後移入資源回收桶",
-                        )
-                    )
+            g_wf = gemini_cfg / "workflows"
+            if g_wf.is_dir() and _mark_visited(g_wf):
+                _audit_deprecated_workflows(g_wf, summary)
 
-        agy_cli_rules = home / ".gemini" / "antigravity-cli" / "rules"
-        if agy_cli_rules.is_dir() and _mark_visited(agy_cli_rules):
-            _audit_rules_dir(agy_cli_rules, "global", "antigravity", [], repo_root, summary)
+        agy_global_wf = home / ".gemini" / "antigravity" / "global_workflows"
+        if agy_global_wf.is_dir() and _mark_visited(agy_global_wf):
+            _audit_deprecated_workflows(agy_global_wf, summary)
+
+        agy_cli_dir = home / ".gemini" / "antigravity-cli"
+        if agy_cli_dir.is_dir():
+            cli_rules_entries = _load_registered_entries(agy_cli_dir / "rules.json")
+            cli_skills_entries = _load_registered_entries(agy_cli_dir / "skills.json")
+            cli_rules = agy_cli_dir / "rules"
+            if cli_rules.is_dir() and _mark_visited(cli_rules):
+                _audit_rules_dir(
+                    cli_rules, "global", "antigravity", cli_rules_entries, repo_root, summary
+                )
+            cli_skills = agy_cli_dir / "skills"
+            if cli_skills.is_dir() and _mark_visited(cli_skills):
+                _audit_skills_dir(
+                    cli_skills, "global", "antigravity", cli_skills_entries, repo_root, summary
+                )
+
+        g_opencode_cfg = home / ".config" / "opencode" / "opencode.jsonc"
+        if g_opencode_cfg.is_file() and _mark_visited(g_opencode_cfg):
+            _audit_opencode_config(g_opencode_cfg, g_opencode_cfg.parent, summary)
 
         for agent_name, rules_p, skills_p in (
             ("claude", home / ".claude" / "rules", home / ".claude" / "skills"),
-            ("shared", None, home / ".agents" / "skills"),
             ("opencode", None, home / ".config" / "opencode" / "skills"),
+            ("codex", None, home / ".codex" / "skills"),
+            ("shared", None, home / ".agents" / "skills"),
         ):
             if rules_p and rules_p.is_dir() and _mark_visited(rules_p):
                 _audit_rules_dir(rules_p, "global", agent_name, [], repo_root, summary)
@@ -2017,45 +2328,146 @@ def run_audit(
             )
         )
 
-    # 3.1 OpenAI Codex 32 KiB 合併指令上限檢查
-    codex_chain_bytes = 0
-    if not skip_global:
-        home = Path.home()
-        g_ovr = home / ".codex" / "AGENTS.override.md"
-        g_agt = home / ".codex" / "AGENTS.md"
-        if g_ovr.is_file():
-            codex_chain_bytes += g_ovr.stat().st_size
-        elif g_agt.is_file():
-            codex_chain_bytes += g_agt.stat().st_size
-    for directory in _dir_chain(repo_root, ws_resolved):
-        d_ovr = directory / "AGENTS.override.md"
-        d_agt = directory / "AGENTS.md"
-        if d_ovr.is_file():
-            codex_chain_bytes += d_ovr.stat().st_size
-        elif d_agt.is_file():
-            codex_chain_bytes += d_agt.stat().st_size
-    if codex_chain_bytes > CODEX_MAX_BYTES:
+    # 4. 彙整 Codex CLI 合併規則上限（32 KiB）
+    codex_bytes = sum(
+        rec.bytes_size
+        for rec in summary.scanned_files
+        if rec.kind == "instruction"
+        and (
+            rec.agent == "codex"
+            or (rec.scope == "workspace" and Path(rec.path).name == "AGENTS.md")
+        )
+    )
+    summary.codex_total_bytes = codex_bytes
+    summary.codex_budget_percent = round(
+        (codex_bytes / CODEX_DOC_MAX_BYTES) * 100.0, 1
+    )
+    if codex_bytes > CODEX_DOC_MAX_BYTES:
         summary.findings.append(
             Finding(
                 severity="blocking",
-                category="codex_budget_exceeded",
-                file="(OpenAI Codex Combined Instructions Total)",
+                category="codex_doc_cap",
+                file="(Codex Combined AGENTS.md Total)",
                 line=None,
-                message=f"Codex 合併指令檔共 {codex_chain_bytes:,} bytes，已超過預設 32 KiB（32,768 bytes）上限，超標內容會被截斷",
+                message=f"Codex 合併規則大小達 {codex_bytes:,} bytes，超過預設 32 KiB（32,768 bytes）上限",
+            )
+        )
+    elif codex_bytes >= CODEX_DOC_WARN_BYTES:
+        summary.findings.append(
+            Finding(
+                severity="warning",
+                category="codex_doc_warn",
+                file="(Codex Combined AGENTS.md Total)",
+                line=None,
+                message=f"Codex 合併規則大小達 {codex_bytes:,} bytes（佔 32 KiB 上限之 {summary.codex_budget_percent}%），建議適度精簡",
             )
         )
 
-    # 4. 盤點 Harness 擴充層（Hooks / Plugins / MCP / Memory）
+    # 5. 跨引擎同步差異偵測
+    _check_cross_engine_sync(summary)
+
+    # 6. 唯讀安全語法修復 Diff 預覽
+    if build_fixes:
+        _build_fix_previews(summary)
+
+    # 7. 盤點 Harness 擴充層（Hooks / Plugins / MCP / Memory）
     _scan_harness_layers(ws_resolved, repo_root, skip_global, summary)
 
-    # 5. 全工作區專案園藝與技術棧總覽（選用）
+    # 8. 全工作區專案園藝與技術棧總覽（選用）
     if all_projects:
         _scan_all_projects(ws_resolved, summary)
 
     return summary
 
 
-def format_markdown(summary: AuditSummary) -> str:
+def _display_records(
+    records: list[FileRecord], merge_skills: bool
+) -> list[dict[str, Any]]:
+    """準備清冊顯示列；啟用 merge_skills 時將跨引擎完全一致的同名全域技能收斂為單列。"""
+    if not merge_skills:
+        return [
+            {
+                "scope": r.scope,
+                "kind": r.kind,
+                "agent": r.agent,
+                "trigger": r.trigger or "-",
+                "lines": r.lines,
+                "byte_note": (
+                    f"{r.bytes_size:,} (展開 {r.expanded_bytes:,})"
+                    if r.expanded_bytes != r.bytes_size
+                    else f"{r.bytes_size:,}"
+                ),
+                "est_tokens": r.est_tokens,
+                "path": r.path,
+            }
+            for r in records
+        ]
+
+    rows: list[dict[str, Any]] = []
+    skill_groups: dict[tuple[str, str], list[FileRecord]] = {}
+    group_order: list[tuple[str, str]] = []
+
+    for r in records:
+        if r.scope == "global" and r.kind == "skill" and r.skill_name and r.sha256:
+            key = (r.skill_name, r.sha256)
+            if key not in skill_groups:
+                skill_groups[key] = []
+                group_order.append(key)
+            skill_groups[key].append(r)
+        else:
+            rows.append(
+                {
+                    "scope": r.scope,
+                    "kind": r.kind,
+                    "agent": r.agent,
+                    "trigger": r.trigger or "-",
+                    "lines": r.lines,
+                    "byte_note": (
+                        f"{r.bytes_size:,} (展開 {r.expanded_bytes:,})"
+                        if r.expanded_bytes != r.bytes_size
+                        else f"{r.bytes_size:,}"
+                    ),
+                    "est_tokens": r.est_tokens,
+                    "path": r.path,
+                }
+            )
+
+    for key in group_order:
+        grp = skill_groups[key]
+        first = grp[0]
+        if len(grp) == 1:
+            rows.append(
+                {
+                    "scope": first.scope,
+                    "kind": first.kind,
+                    "agent": first.agent,
+                    "trigger": first.trigger or "-",
+                    "lines": first.lines,
+                    "byte_note": f"{first.bytes_size:,}",
+                    "est_tokens": first.est_tokens,
+                    "path": first.path,
+                }
+            )
+        else:
+            agents = ", ".join(sorted({g.agent for g in grp}))
+            rows.append(
+                {
+                    "scope": "global",
+                    "kind": "skill",
+                    "agent": agents,
+                    "trigger": first.trigger or "-",
+                    "lines": first.lines,
+                    "byte_note": f"{first.bytes_size:,}",
+                    "est_tokens": first.est_tokens,
+                    "path": f"{key[0]} ({len(grp)} 處一致, #{key[1][:8]})",
+                }
+            )
+    return rows
+
+
+def format_markdown(
+    summary: AuditSummary, merge_skills: bool = True, include_fixes: bool = False
+) -> str:
     """將快篩結果格式化為清晰易讀的 Markdown 報告。"""
     if not summary.baseline_exists:
         baseline_note = f"`{summary.baseline_path}`（**遺失**）"
@@ -2071,46 +2483,51 @@ def format_markdown(summary: AuditSummary) -> str:
     else:
         baseline_note = f"`{summary.baseline_path}`（未標記 `last_verified_date`）"
 
+    display_rows = _display_records(summary.scanned_files, merge_skills=merge_skills)
+    merged_note = (
+        f"（顯示 `{len(display_rows)}` 列，已收斂同名一致技能）"
+        if merge_skills and len(display_rows) < len(summary.scanned_files)
+        else ""
+    )
+
     lines: list[str] = [
         "# Prompt & Rules 靜態健檢快篩報告",
         "",
         f"- **目標工作區**：`{summary.workspace}`",
         f"- **Git / 專案根目錄**：`{summary.repo_root}`",
         f"- **官方規範基準檔**：{baseline_note}",
-        f"- **已盤點檔案數**：`{len(summary.scanned_files)}` 份",
+        f"- **已盤點檔案數**：`{len(summary.scanned_files)}` 份{merged_note}",
         (
             f"- **Antigravity 常駐規則總大小**：`{summary.agy_always_on_bytes:,} bytes` "
             f"/ 估算約 `{summary.agy_always_on_est_tokens:,} tokens` "
             f"（佔 `20,000 tokens` 預算之 **{summary.agy_budget_percent}%**）"
         ),
+        (
+            f"- **Codex 合併規則大小**：`{summary.codex_total_bytes:,} bytes` "
+            f"（佔 `32 KiB / 32,768 bytes` 上限之 **{summary.codex_budget_percent}%**）"
+        ),
         "",
         "## 1. 設定檔盤點清冊",
         "",
-        "| 層級 | 類型 | 適用引擎 | 觸發方式 | 行數 | 大小 (Bytes) | 估算 Tokens | 檔案路徑 |",
+        "| 層級 | 類型 | 適用引擎 | 觸發方式 | 行數 | 大小 (Bytes) | 估算 Tokens | 檔案路徑 / 技能 |",
         "|---|---|---|---|---:|---:|---:|---|",
     ]
 
-    for rec in summary.scanned_files:
-        trig = rec.trigger or "-"
-        byte_note = (
-            f"{rec.bytes_size:,} (展開 {rec.expanded_bytes:,})"
-            if rec.expanded_bytes != rec.bytes_size
-            else f"{rec.bytes_size:,}"
-        )
+    for row in display_rows:
         lines.append(
-            f"| {rec.scope} | {rec.kind} | {rec.agent} | `{trig}` | "
-            f"{rec.lines} | {byte_note} | ~{rec.est_tokens:,} | `{rec.path}` |"
+            f"| {row['scope']} | {row['kind']} | {row['agent']} | `{row['trigger']}` | "
+            f"{row['lines']} | {row['byte_note']} | ~{row['est_tokens']:,} | `{row['path']}` |"
         )
 
     lines.extend(["", "## 2. 靜態檢查發現項目", ""])
     if not summary.findings:
-        lines.append("- （無異常發現：YAML 格式、大小上限、路徑引用與個人規則規範皆通過靜態檢查）")
+        lines.append("- （無異常發現：YAML 格式、大小上限、路徑引用、跨引擎同步與個人規則規範皆通過靜態檢查）")
     else:
         severity_label = {
-            "blocking": "🔴 阻斷性問題（無聲丟棄 / 截斷 / 超標）",
-            "warning": "🟠 警告（接近上限 / 失效路徑 / 格式疑慮）",
+            "blocking": "🔴 阻斷性問題（無聲丟棄 / 舊 Workflows / 截斷超標）",
+            "warning": "🟠 警告（接近上限 / 失效路徑 / 跨引擎漂移）",
             "personal_rule": "🔵 個人規則對齊提醒",
-            "suggestion": "⚪ 結構優化建議",
+            "suggestion": "⚪ 結構優化與同步建議",
         }
         for sev_key in ("blocking", "warning", "personal_rule", "suggestion"):
             matched = [f for f in summary.findings if f.severity == sev_key]
@@ -2122,7 +2539,7 @@ def format_markdown(summary: AuditSummary) -> str:
                 lines.append(f"- `{loc}` — {item.message}")
             lines.append("")
 
-    lines.extend(["## 3. 舊模型高壓字眼快篩（非程式碼區塊）", ""])
+    lines.extend(["## 3. 舊模型高壓字眼快篩（非程式碼區塊，已排除 GitHub Alert）", ""])
     if not summary.legacy_hits:
         lines.append("- （未偵測到全大寫 `CRITICAL`、`IMPORTANT`、`NEVER EVER` 等高壓冗詞）")
     else:
@@ -2133,68 +2550,420 @@ def format_markdown(summary: AuditSummary) -> str:
         for hit in summary.legacy_hits:
             lines.append(f"- `{hit.file}:{hit.line}` [`{hit.keyword}`] {hit.snippet}")
 
-    lines.extend(["", "## 4. 規則減法初篩（`[補丁]` 到期與寫死模型代號）", ""])
-    if not summary.patch_hits and not summary.model_pin_hits:
-        lines.append("- （未偵測到 `[補丁 YYYY-MM]` 標記或寫死模型代號）")
-    else:
-        if summary.patch_hits:
-            lines.append(f"### `[補丁 YYYY-MM]` 標記（滿 {PATCH_EXPIRE_DAYS} 天建議消融複檢）")
-            for ph in summary.patch_hits:
-                tag = "到期" if ph.expired else "未到期"
-                age = f"{ph.days_old} 天" if ph.days_old is not None else "日期不明"
-                lines.append(f"- `{ph.file}:{ph.line}` [`{ph.tag_date}` / {age} / {tag}] {ph.snippet}")
-            lines.append("")
-        if summary.model_pin_hits:
-            lines.append("### 疑似寫死模型代號／檔位（`[版本綁死]`）")
-            for mh in summary.model_pin_hits:
-                lines.append(f"- `{mh.file}:{mh.line}` [`{mh.matched_text}`] {mh.snippet}")
-
-    lines.extend(["", "## 5. Harness 擴充層盤點（Hooks / Plugins / MCP / Memory）", ""])
-    if not summary.harness_items:
-        lines.append("- （未偵測到擴充層項目或已略過全域掃描）")
-    else:
-        lines.append("| 層級 | 範圍 | 引擎 | 名稱 | 狀態 | 詳情 |")
-        lines.append("|---|---|---|---|---|---|")
-        for item in summary.harness_items:
-            lines.append(
-                f"| {item.layer} | {item.scope} | {item.agent} | `{item.name}` | `{item.status}` | {item.detail} |"
-            )
-    if summary.canary_evals_path:
-        lines.append("")
-        lines.append(
-            f"- **金絲雀消融題庫**：`{summary.canary_evals_path}`（最後更新：距今 **{summary.canary_evals_days_ago}** 天）"
-        )
-
-    if summary.project_overviews:
-        lines.extend(["", "## 6. 全工作區專案園藝與技術棧總覽", ""])
-        lines.append(
-            f"共掃描到 `{len(summary.project_overviews)}` 個專案（已自動排除 `backup/`、`.venv/`、`node_modules/`、`dist/`）："
-        )
-        lines.append("")
-        lines.append("| 專案路徑 | `AGENTS.md` 行數 | 已知的坑 | 技術棧關鍵字 | 已標註按需外掛 | `PROGRESS.md` 更新 |")
-        lines.append("|---|---:|---:|---|---|---|")
-        for po in summary.project_overviews:
-            ag_col = f"{po.agents_md_lines}" if po.has_agents_md else "無"
-            pit_col = f"{po.known_pits_count}" if po.has_agents_md else "-"
-            tags_col = ", ".join(po.tech_tags) if po.tech_tags else "-"
-            plugin_col = po.on_demand_plugins or "-"
-            prog_col = (
-                f"{po.progress_last_modified_days} 天前"
-                if po.progress_last_modified_days is not None
-                else "-"
-            )
-            lines.append(
-                f"| `{po.rel_path}` | {ag_col} | {pit_col} | {tags_col} | {plugin_col} | {prog_col} |"
-            )
+    if include_fixes:
+        lines.extend(["", "## 4. 安全語法修復 Diff 預覽（唯讀，未修改原檔）", ""])
+        if not summary.fix_previews:
+            lines.append("- （目前無可自動產生預覽之確定性語法錯誤）")
+        else:
+            for fp in summary.fix_previews:
+                lines.append(f"### `{fp.file}` — {fp.description}")
+                lines.append("```diff")
+                lines.append(fp.diff.rstrip("\n"))
+                lines.append("```")
+                lines.append("")
 
     return "\n".join(lines)
+
+
+def format_html(
+    summary: AuditSummary, merge_skills: bool = True, include_fixes: bool = False
+) -> str:
+    """產出零外部依賴、暖米白＋石墨炭灰風格的單檔 HTML 視覺化報告。"""
+    esc = html.escape
+    display_rows = _display_records(summary.scanned_files, merge_skills=merge_skills)
+    counts = {
+        sev: sum(1 for f in summary.findings if f.severity == sev)
+        for sev in ("blocking", "warning", "personal_rule", "suggestion")
+    }
+    sev_labels = {
+        "blocking": "阻斷性",
+        "warning": "警告",
+        "personal_rule": "個人規則",
+        "suggestion": "建議",
+    }
+
+    agy_pct_clamped = min(100.0, max(0.0, summary.agy_budget_percent))
+    codex_pct_clamped = min(100.0, max(0.0, summary.codex_budget_percent))
+    agy_bar_color = (
+        "#B91C1C"
+        if summary.agy_budget_percent > 100
+        else ("#C2410C" if summary.agy_budget_percent >= 80 else "#0F766E")
+    )
+    codex_bar_color = (
+        "#B91C1C"
+        if summary.codex_budget_percent > 100
+        else ("#C2410C" if summary.codex_budget_percent >= 85 else "#4D7C0F")
+    )
+
+    baseline_text = (
+        f"{summary.baseline_last_verified}（距今 {summary.baseline_days_ago} 天）"
+        if summary.baseline_exists and summary.baseline_last_verified
+        else ("基準檔遺失" if not summary.baseline_exists else "未標記日期")
+    )
+
+    findings_html_parts: list[str] = []
+    for item in summary.findings:
+        loc = f"{item.file}:{item.line}" if item.line else item.file
+        search_blob = esc(f"{item.severity} {item.category} {loc} {item.message}".lower())
+        findings_html_parts.append(
+            f'<div class="finding-card sev-{esc(item.severity)}" data-sev="{esc(item.severity)}" data-text="{search_blob}">'
+            f'<div class="finding-meta">'
+            f'<span class="tag tag-{esc(item.severity)}">{esc(sev_labels.get(item.severity, item.severity))}</span>'
+            f'<code class="loc">{esc(loc)}</code>'
+            f"</div>"
+            f'<div class="finding-msg">{esc(item.message)}</div>'
+            f"</div>"
+        )
+    findings_html = (
+        "\n".join(findings_html_parts)
+        if findings_html_parts
+        else '<div class="empty-state">無異常發現，所有靜態檢查項目皆通過。</div>'
+    )
+
+    table_rows_html = "\n".join(
+        f"<tr>"
+        f"<td>{esc(r['scope'])}</td>"
+        f"<td>{esc(r['kind'])}</td>"
+        f"<td>{esc(r['agent'])}</td>"
+        f"<td><code>{esc(r['trigger'])}</code></td>"
+        f'<td class="num">{r["lines"]}</td>'
+        f'<td class="num">{esc(r["byte_note"])}</td>'
+        f'<td class="num">~{r["est_tokens"]:,}</td>'
+        f'<td><code class="path-cell">{esc(r["path"])}</code></td>'
+        f"</tr>"
+        for r in display_rows
+    )
+
+    legacy_html = (
+        "\n".join(
+            f'<div class="legacy-item">'
+            f'<span class="tag tag-suggestion">{esc(h.keyword)}</span> '
+            f'<code class="loc">{esc(h.file)}:{h.line}</code> '
+            f'<span class="legacy-snip">{esc(h.snippet)}</span>'
+            f"</div>"
+            for h in summary.legacy_hits
+        )
+        if summary.legacy_hits
+        else '<div class="empty-state">未偵測到高壓冗詞（已排除 GitHub Markdown Alert）。</div>'
+    )
+
+    fixes_section = ""
+    if include_fixes:
+        if summary.fix_previews:
+            fix_cards = "\n".join(
+                f'<details class="fix-card">'
+                f"<summary><strong>{esc(fp.description)}</strong> — <code>{esc(fp.file)}</code></summary>"
+                f'<pre class="diff-view">{esc(fp.diff)}</pre>'
+                f"</details>"
+                for fp in summary.fix_previews
+            )
+        else:
+            fix_cards = '<div class="empty-state">目前無可自動產生預覽之確定性語法錯誤。</div>'
+        fixes_section = f'<section class="panel"><h2>安全語法修復 Diff 預覽（唯讀）</h2>{fix_cards}</section>'
+
+    template = r"""<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prompt Audit 健檢報告</title>
+<style>
+  :root {
+    --bg: #FAF7F2;
+    --surface: #F6F4EE;
+    --card: #FCFBF8;
+    --ink: #1E2022;
+    --muted: #5C6166;
+    --line: #E5E0D5;
+    --red: #B91C1C;
+    --orange: #C2410C;
+    --teal: #0F766E;
+    --moss: #4D7C0F;
+    --slate: #475569;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Noto Sans TC", "Microsoft JhengHei", system-ui, -apple-system, sans-serif;
+    background-color: var(--bg);
+    background-image: radial-gradient(#DED7C8 0.7px, transparent 0.7px);
+    background-size: 16px 16px;
+    color: var(--ink);
+    line-height: 1.5;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 24px 20px 48px; }
+  header {
+    background: var(--ink);
+    color: #FAF7F2;
+    padding: 18px 22px;
+    border-radius: 6px;
+    margin-bottom: 18px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+  }
+  header h1 { margin: 0; font-size: 1.25rem; letter-spacing: 0.02em; }
+  .header-meta { font-size: 0.85rem; color: #D8D3C8; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .kpi {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 12px 14px;
+  }
+  .kpi-label { font-size: 0.78rem; color: var(--muted); }
+  .kpi-value { font-size: 1.35rem; font-weight: 700; margin-top: 2px; }
+  .kpi.blocking { border-left: 4px solid var(--red); }
+  .kpi.warning { border-left: 4px solid var(--orange); }
+  .kpi.personal { border-left: 4px solid var(--teal); }
+  .kpi.suggestion { border-left: 4px solid var(--moss); }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 16px 18px;
+    margin-bottom: 16px;
+  }
+  .panel h2 {
+    margin: 0 0 12px;
+    font-size: 1.02rem;
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 6px;
+  }
+  .meter { margin-bottom: 12px; }
+  .meter:last-child { margin-bottom: 0; }
+  .meter-head { display: flex; justify-content: space-between; font-size: 0.86rem; margin-bottom: 5px; }
+  .meter-track {
+    height: 12px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .meter-fill { height: 100%; border-radius: 3px; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+  .filter-btn {
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--ink);
+    padding: 5px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 0.82rem;
+  }
+  .filter-btn.active { background: var(--ink); color: #FAF7F2; border-color: var(--ink); }
+  .search-box {
+    margin-left: auto;
+    padding: 5px 10px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: #FFFFFF;
+    color: var(--ink);
+    font-size: 0.85rem;
+    min-width: 210px;
+  }
+  .finding-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+  }
+  .finding-card.sev-blocking { border-left: 4px solid var(--red); }
+  .finding-card.sev-warning { border-left: 4px solid var(--orange); }
+  .finding-card.sev-personal_rule { border-left: 4px solid var(--teal); }
+  .finding-card.sev-suggestion { border-left: 4px solid var(--moss); }
+  .finding-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 4px; }
+  .finding-msg { font-size: 0.9rem; }
+  .tag {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: 4px;
+    font-size: 0.75rem;
+    font-weight: 700;
+    color: #FAF7F2;
+  }
+  .tag-blocking { background: var(--red); }
+  .tag-warning { background: var(--orange); }
+  .tag-personal_rule { background: var(--teal); }
+  .tag-suggestion { background: var(--slate); }
+  code { font-family: Consolas, "Cascadia Mono", ui-monospace, monospace; font-size: 0.82rem; }
+  .loc { color: var(--muted); word-break: break-all; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+  th, td { border-bottom: 1px solid var(--line); padding: 7px 8px; text-align: left; }
+  th { background: var(--surface); font-weight: 700; white-space: nowrap; }
+  td.num, th.num { text-align: right; white-space: nowrap; }
+  .path-cell { word-break: break-all; }
+  .legacy-item { padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 0.85rem; }
+  .legacy-item:last-child { border-bottom: none; }
+  .legacy-snip { color: var(--muted); }
+  .empty-state { color: var(--muted); font-size: 0.9rem; padding: 8px 0; }
+  .fix-card {
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 8px 12px;
+    margin-bottom: 10px;
+    background: var(--surface);
+  }
+  .fix-card summary { cursor: pointer; font-size: 0.9rem; }
+  .diff-view {
+    margin: 10px 0 2px;
+    padding: 10px;
+    background: #1E2022;
+    color: #F6F4EE;
+    border-radius: 4px;
+    overflow-x: auto;
+    font-size: 0.8rem;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Prompt &amp; Rules 靜態健檢報告</h1>
+      <div class="header-meta">工作區：__WORKSPACE__</div>
+    </div>
+    <div class="header-meta">規範基準：__BASELINE__</div>
+  </header>
+
+  <div class="kpi-grid">
+    <div class="kpi"><div class="kpi-label">已盤點檔案</div><div class="kpi-value">__TOTAL_FILES__</div></div>
+    <div class="kpi blocking"><div class="kpi-label">阻斷性問題</div><div class="kpi-value">__CNT_BLOCKING__</div></div>
+    <div class="kpi warning"><div class="kpi-label">警告</div><div class="kpi-value">__CNT_WARNING__</div></div>
+    <div class="kpi personal"><div class="kpi-label">個人規則提醒</div><div class="kpi-value">__CNT_PERSONAL__</div></div>
+    <div class="kpi suggestion"><div class="kpi-label">結構 / 同步建議</div><div class="kpi-value">__CNT_SUGGESTION__</div></div>
+  </div>
+
+  <section class="panel">
+    <h2>規則預算水位</h2>
+    <div class="meter">
+      <div class="meter-head">
+        <span><strong>Antigravity 常駐規則</strong>（__AGY_BYTES__ bytes）</span>
+        <span>估算 ~__AGY_TOKENS__ / 20,000 tokens（__AGY_PCT__%）</span>
+      </div>
+      <div class="meter-track"><div class="meter-fill" style="width:__AGY_WIDTH__%;background:__AGY_COLOR__;"></div></div>
+    </div>
+    <div class="meter">
+      <div class="meter-head">
+        <span><strong>Codex CLI 合併規則</strong></span>
+        <span>__CODEX_BYTES__ / 32,768 bytes（__CODEX_PCT__%）</span>
+      </div>
+      <div class="meter-track"><div class="meter-fill" style="width:__CODEX_WIDTH__%;background:__CODEX_COLOR__;"></div></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>靜態檢查發現項目</h2>
+    <div class="toolbar">
+      <button type="button" class="filter-btn active" data-filter="all">全部</button>
+      <button type="button" class="filter-btn" data-filter="blocking">阻斷性</button>
+      <button type="button" class="filter-btn" data-filter="warning">警告</button>
+      <button type="button" class="filter-btn" data-filter="personal_rule">個人規則</button>
+      <button type="button" class="filter-btn" data-filter="suggestion">建議</button>
+      <input type="search" id="finding-search" class="search-box" placeholder="搜尋路徑或訊息關鍵字...">
+    </div>
+    <div id="findings-list">
+      __FINDINGS_HTML__
+    </div>
+  </section>
+
+  __FIXES_SECTION__
+
+  <section class="panel">
+    <h2>設定檔盤點清冊</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>層級</th><th>類型</th><th>適用引擎</th><th>觸發</th><th class="num">行數</th><th class="num">大小 (Bytes)</th><th class="num">估算 Tokens</th><th>檔案路徑 / 技能</th></tr>
+        </thead>
+        <tbody>
+          __TABLE_ROWS__
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>舊模型高壓字眼快篩（已排除 GitHub Alert）</h2>
+    __LEGACY_HTML__
+  </section>
+</div>
+<script>
+(function () {
+  var activeSev = "all";
+  var btns = document.querySelectorAll(".filter-btn");
+  var searchInput = document.getElementById("finding-search");
+  var cards = document.querySelectorAll(".finding-card");
+
+  function applyFilter() {
+    var q = (searchInput.value || "").trim().toLowerCase();
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      var sev = card.getAttribute("data-sev") || "";
+      var txt = card.getAttribute("data-text") || "";
+      var matchSev = (activeSev === "all" || sev === activeSev);
+      var matchTxt = (!q || txt.indexOf(q) !== -1);
+      card.style.display = (matchSev && matchTxt) ? "" : "none";
+    }
+  }
+
+  for (var b = 0; b < btns.length; b++) {
+    btns[b].addEventListener("click", function () {
+      for (var k = 0; k < btns.length; k++) {
+        btns[k].classList.remove("active");
+      }
+      this.classList.add("active");
+      activeSev = this.getAttribute("data-filter") || "all";
+      applyFilter();
+    });
+  }
+  searchInput.addEventListener("input", applyFilter);
+})();
+</script>
+</body>
+</html>
+"""
+    replacements = {
+        "__WORKSPACE__": esc(summary.workspace),
+        "__BASELINE__": esc(baseline_text),
+        "__TOTAL_FILES__": str(len(summary.scanned_files)),
+        "__CNT_BLOCKING__": str(counts["blocking"]),
+        "__CNT_WARNING__": str(counts["warning"]),
+        "__CNT_PERSONAL__": str(counts["personal_rule"]),
+        "__CNT_SUGGESTION__": str(counts["suggestion"]),
+        "__AGY_BYTES__": f"{summary.agy_always_on_bytes:,}",
+        "__AGY_TOKENS__": f"{summary.agy_always_on_est_tokens:,}",
+        "__AGY_PCT__": str(summary.agy_budget_percent),
+        "__AGY_WIDTH__": str(agy_pct_clamped),
+        "__AGY_COLOR__": agy_bar_color,
+        "__CODEX_BYTES__": f"{summary.codex_total_bytes:,}",
+        "__CODEX_PCT__": str(summary.codex_budget_percent),
+        "__CODEX_WIDTH__": str(codex_pct_clamped),
+        "__CODEX_COLOR__": codex_bar_color,
+        "__FINDINGS_HTML__": findings_html,
+        "__FIXES_SECTION__": fixes_section,
+        "__TABLE_ROWS__": table_rows_html,
+        "__LEGACY_HTML__": legacy_html,
+    }
+    for token, value in replacements.items():
+        template = template.replace(token, value)
+    return template
 
 
 def main() -> int:
     """CLI 進入點。"""
     _configure_stdio()
     parser = argparse.ArgumentParser(
-        description="針對 Antigravity / AI Agent 規則與技能設定檔執行靜態健檢快篩。"
+        description="針對 Antigravity / Claude Code / OpenCode / Codex 規則與技能設定檔執行靜態健檢快篩。"
     )
     parser.add_argument(
         "--workspace",
@@ -2217,9 +2986,24 @@ def main() -> int:
         help="改以 JSON 格式輸出完整掃描結果",
     )
     parser.add_argument(
+        "--html",
+        default=None,
+        help="將單檔 HTML 視覺化報告輸出至指定路徑",
+    )
+    parser.add_argument(
+        "--fix-preview",
+        action="store_true",
+        help="針對確定性語法錯誤產出唯讀 Unified Diff 預覽（不修改原檔）",
+    )
+    parser.add_argument(
+        "--no-merge-skills",
+        action="store_true",
+        help="展開所有引擎的同名技能原始列（預設收斂一致技能）",
+    )
+    parser.add_argument(
         "--all-projects",
         action="store_true",
-        help="全工作區模式：掃描 1～2 層子專案的 AGENTS.md、舊坑、技術棧與 PROGRESS.md 停滯天數",
+        help="全工作區模式：掃描 1～2 層子專案的 AGENTS.md、已知的坑、技術棧與 PROGRESS.md 停滯天數",
     )
     args = parser.parse_args()
 
@@ -2233,8 +3017,19 @@ def main() -> int:
         ws,
         skip_global=args.skip_global,
         baseline_path=baseline_arg,
+        build_fixes=args.fix_preview,
         all_projects=args.all_projects,
     )
+    merge_skills = not args.no_merge_skills
+
+    if args.html:
+        html_path = Path(args.html).expanduser()
+        html_path.parent.mkdir(parents=True, exist_ok=True)
+        html_content = format_html(
+            summary, merge_skills=merge_skills, include_fixes=args.fix_preview
+        )
+        html_path.write_text(html_content, encoding="utf-8")
+
     if args.json:
         payload = {
             "workspace": summary.workspace,
@@ -2246,19 +3041,28 @@ def main() -> int:
             "agy_always_on_bytes": summary.agy_always_on_bytes,
             "agy_always_on_est_tokens": summary.agy_always_on_est_tokens,
             "agy_budget_percent": summary.agy_budget_percent,
+            "codex_total_bytes": summary.codex_total_bytes,
+            "codex_budget_percent": summary.codex_budget_percent,
             "scanned_files": [asdict(f) for f in summary.scanned_files],
             "findings": [asdict(f) for f in summary.findings],
             "legacy_hits": [asdict(h) for h in summary.legacy_hits],
+            "fix_previews": [asdict(p) for p in summary.fix_previews],
             "patch_hits": [asdict(p) for p in summary.patch_hits],
             "model_pin_hits": [asdict(m) for m in summary.model_pin_hits],
-            "harness_items": [asdict(i) for i in summary.harness_items],
-            "project_overviews": [asdict(p) for p in summary.project_overviews],
+            "harness_items": [asdict(h) for h in summary.harness_items],
+            "project_overviews": [asdict(o) for o in summary.project_overviews],
             "canary_evals_path": summary.canary_evals_path,
             "canary_evals_days_ago": summary.canary_evals_days_ago,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print(format_markdown(summary))
+        print(
+            format_markdown(
+                summary, merge_skills=merge_skills, include_fixes=args.fix_preview
+            )
+        )
+        if args.html:
+            print(f"\n[OK] 已輸出單檔 HTML 報告：{Path(args.html).expanduser().resolve()}")
     return 0
 
 

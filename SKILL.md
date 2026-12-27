@@ -21,9 +21,13 @@ python "<本技能所在目錄>/scripts/audit_scanner.py" --workspace "<當前�
 
 - 常用選用參數：
   - `--all-projects`：全工作區模式（掃描 1～2 層子專案的 `AGENTS.md` 行數、已知的坑、技術棧標籤、已標註按需外掛與 `PROGRESS.md` 停滯天數，自動排除 `backup/`、`.venv/`、`node_modules/`、`dist/`）。
+  - `--fix-preview`：針對確定性語法錯誤產出唯讀 Unified Diff 預覽（不修改原檔）。
+  - `--html "<路徑>"`：將單檔 HTML 視覺化報告輸出至指定路徑（暖米白＋石墨炭灰風格、零外部依賴）。
+  - `--no-merge-skills`：展開所有引擎的同名全域技能原始列（預設收斂內容一致的技能）。
   - `--skip-global`：只檢查目前工作區，略過使用者家目錄的全域設定。
   - `--baseline "<路徑>"`：指定自訂的規範基準檔路徑（預設讀取同技能下的 `references/spec_baseline.md`）。
   - `--json`：改以 JSON 格式輸出原始掃描結果供後續處理。
+- **跨工具一鍵部署**：修改母本後可執行 `python scripts/deploy_skill.py --dry-run` 預覽，再依需要同步至本機已安裝工具目錄。
 - **補充檢查對話實際 Context 水位**：
   - 在 **Antigravity CLI (`agy`)** 環境，可搭配執行 `/context` 檢視視覺化 Token 分配。
   - 在 **Antigravity 桌面版 / IDE** 環境，可搭配 `usage-monitor` 外掛（MCP `get_conversation_usage` 或側欄面板）確認實際常駐規則佔比與壓縮水位。
